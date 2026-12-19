@@ -11,7 +11,7 @@ behaves like AOSP's Dialer app; none of AOSP's code is used.
 
 Phone talks to the modem through **omatel-agent**, the background service
 it shares with Messages, from the
-[omatel](https://github.com/derekross/omatel) repository. The agent keeps
+[omatel](https://github.com/omamobile/omatel) repository. The agent keeps
 running when the app is closed: it rings for incoming calls, writes the call log and notifies you of missed calls.
 Phone reads the same stores and address book as the agent, and uses
 omatel's shared crates, pinned to an omatel release tag.
