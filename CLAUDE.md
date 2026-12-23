@@ -1,7 +1,7 @@
 # omaphone
 
-Omarchy Mobile's Phone app. It uses omatel's shared crates
-(https://github.com/derekross/omatel) as git dependencies pinned to a
+Omamobile's Phone app. It uses omatel's shared crates
+(https://github.com/omamobile/omatel) as git dependencies pinned to a
 release tag, and talks to the modem only through omatel-agent's
 session-bus API (`omatel-api`).
 

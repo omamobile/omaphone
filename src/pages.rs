@@ -673,6 +673,10 @@ impl Ui {
 pub(crate) fn copy_on_long_press(ui: &Rc<Ui>, row: &adw::ActionRow, raw: &str) {
     const HOLD: std::time::Duration = std::time::Duration::from_millis(2000);
     const SLOP: f64 = 12.0;
+    // A withheld number: nothing to copy.
+    if raw.is_empty() {
+        return;
+    }
     let drag = gtk::GestureDrag::new();
     drag.set_propagation_phase(gtk::PropagationPhase::Capture);
     let timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));

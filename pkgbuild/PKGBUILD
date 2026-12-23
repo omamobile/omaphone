@@ -1,13 +1,13 @@
 # Maintainer: Derek Ross <derekross@gmail.com>
 #
-# Builds omaphone from this checkout. Omarchy Mobile's packages/omaphone builds a
+# Builds omaphone from this checkout. Omamobile's packages/omaphone builds a
 # pinned release the same way.
 pkgname=omaphone
 pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$startdir/../Cargo.toml" | head -1)
 pkgrel=1
 pkgdesc="Phone: dialpad with smart dial, call log, favorites, contacts and the in-call screen"
 arch=('aarch64' 'x86_64')
-url="https://github.com/derekross/omaphone"
+url="https://github.com/omamobile/omaphone"
 license=('GPL-3.0-or-later' 'MIT')
 depends=('omatel-agent>=0.2.1' 'gcc-libs' 'glib2' 'glibc' 'gtk4>=4.14' 'libadwaita>=1.5' 'sqlite' 'hicolor-icon-theme')
 makedepends=('cargo' 'pkgconf')
