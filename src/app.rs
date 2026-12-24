@@ -211,8 +211,14 @@ impl Ui {
             .default_height(1000)
             .build();
         let views = adw::ViewStack::new();
+        // Contacts and its search must fit above the on-screen keyboard; with
+        // one size for every page they would need the keypad's.
+        views.set_vhomogeneous(false);
+        views.set_hhomogeneous(false);
         let nav = adw::NavigationView::new();
         let top = gtk::Stack::builder()
+            .hhomogeneous(false)
+            .vhomogeneous(false)
             .transition_type(gtk::StackTransitionType::Crossfade)
             .build();
         let toasts = adw::ToastOverlay::new();
