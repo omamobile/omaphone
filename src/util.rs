@@ -180,6 +180,41 @@ pub fn call_status(state: &str, talked_secs: Option<i64>) -> String {
     }
 }
 
+/// What one look at the agent's calls says about a call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Seen {
+    There,
+    Missing,
+    NoAnswer,
+}
+
+/// Whether a call is over, as far as anyone can tell.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum End {
+    GoesOn,
+    Ended,
+    Unknown,
+}
+
+/// A call has ended when two looks in a row miss it: an agent that has
+/// just started doesn't list the calls it is about to find.
+pub fn end_of_call(seen: Seen, missing_before: bool) -> End {
+    match seen {
+        Seen::There => End::GoesOn,
+        Seen::Missing if missing_before => End::Ended,
+        Seen::Missing | Seen::NoAnswer => End::Unknown,
+    }
+}
+
+/// The line above the red button, for a call in doubt.
+pub fn hangup_note(end: Option<End>) -> &'static str {
+    match end {
+        Some(End::GoesOn) => "Not hung up. The other side may still hear you",
+        Some(End::Unknown) => "Can't tell if the call has ended. The other side may still hear you",
+        Some(End::Ended) | None => "",
+    }
+}
+
 /// An input event, reduced to what decides whether the last input was touch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InputEvent {
@@ -238,6 +273,20 @@ impl TouchMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_answer_is_no_end() {
+        for before in [false, true] {
+            assert_eq!(end_of_call(Seen::NoAnswer, before), End::Unknown);
+            assert_eq!(end_of_call(Seen::There, before), End::GoesOn);
+        }
+        assert_eq!(end_of_call(Seen::Missing, false), End::Unknown);
+        assert_eq!(end_of_call(Seen::Missing, true), End::Ended);
+        assert!(hangup_note(None).is_empty());
+        for end in [End::GoesOn, End::Unknown] {
+            assert!(hangup_note(Some(end)).contains("may still hear you"));
+        }
+    }
 
     #[test]
     fn vcard_paths_from_arguments() {
