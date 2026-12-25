@@ -32,7 +32,8 @@ docker run --rm --user "$(id -u):$(id -g)" -e W="${size%x*}" -e H="${size#*x}" \
     details 1; wait 0.6; shot /out/call-details.png; back; wait 0.4;
     tab contacts; wait 0.5; shot /out/contacts.png;
     open-contact 1; wait 0.6; shot /out/contact.png;
-    edit-contact; wait 0.6; shot /out/contact-edit.png; back; back; wait 0.4;
+    edit-contact; wait 0.6; shot /out/contact-edit.png;
+    save-contact; wait 0.6; shot /out/contact-saved.png; back; wait 0.4;
     new-contact; wait 0.6; shot /out/contact-new.png; back; wait 0.4;
     fake-incoming +12025550101; wait 0.6; shot /out/incoming.png;
     fake-call +12025550100 active; wait 1.2; shot /out/in-call.png;

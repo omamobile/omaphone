@@ -183,6 +183,8 @@ pub struct Ui {
     pub recent_numbers: RefCell<Vec<String>>,
     pub contact_uids: RefCell<Vec<String>>,
     pub open_contact: RefCell<Option<String>>,
+    /// Save on the contact edit page, for the script.
+    pub save_contact: glib::WeakRef<gtk::Button>,
     /// A monitor per watched address book directory.
     pub monitors: RefCell<HashMap<PathBuf, gio::FileMonitor>>,
     /// Keeps the Omarchy theme followed.
@@ -311,6 +313,7 @@ impl Ui {
             recent_numbers: RefCell::new(Vec::new()),
             contact_uids: RefCell::new(Vec::new()),
             open_contact: RefCell::new(None),
+            save_contact: glib::WeakRef::new(),
             monitors: RefCell::new(HashMap::new()),
             _theme: RefCell::new(theme),
             reload_pending: RefCell::new(None),
@@ -1395,6 +1398,10 @@ impl Ui {
                     self.edit_contact(uid, None);
                 }
                 Step::NewContact => self.edit_contact(None, None),
+                Step::SaveContact => match self.save_contact.upgrade() {
+                    Some(b) => b.emit_clicked(),
+                    None => tracing::warn!("no contact page to save"),
+                },
                 Step::Back => {
                     self.nav.pop();
                 }
