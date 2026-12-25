@@ -48,6 +48,12 @@ const EXTRA_CSS: &str = "
 .route-note { font-size: 12px; opacity: 0.7; }
 .call-button, .hangup-button { padding: 0; min-width: 76px; min-height: 76px; }
 .incall-toggle { padding: 0; }
+/* The drop under the text cursor is a small surface of its own, and
+   libadwaita's top padding puts it 24px up from the bottom of the text. In
+   a one-line row that covers the text, so a tap within 30px either side of
+   the cursor goes to the drop and the cursor stays where it is. The drop
+   itself is drawn in the same place. */
+cursor-handle.insertion-cursor { padding-top: 0; }
 /* After touch, no hover or press look on the tabs that aren't selected:
    GTK leaves :hover on the widget under the last touch point, or under a
    pointer that never moved once the layout shifts, and on the tab bar it
