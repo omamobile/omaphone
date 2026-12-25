@@ -409,6 +409,7 @@ impl Ui {
             .css_classes(["suggested-action"])
             .build();
         header.pack_end(&save);
+        self.save_contact.set(Some(&save));
         let title = if existing.is_some() {
             "Edit contact"
         } else {
@@ -469,7 +470,9 @@ impl Ui {
                     tracing::info!("contact saved");
                     ui.nav.pop();
                     ui.refresh_contacts_everywhere();
-                    if let Some(u) = ui.open_contact.borrow().clone() {
+                    // The borrow ends here: `show_contact` sets `open_contact`.
+                    let open = ui.open_contact.borrow().clone();
+                    if let Some(u) = open {
                         if u == c.uid {
                             // Re-open the contact page with the new data.
                             ui.nav.pop();

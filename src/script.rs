@@ -5,8 +5,9 @@
 //!
 //! Steps: `wait SECONDS`, `tab favorites|recents|contacts|keypad`,
 //! `type DIGITS` (into the dialpad), `open-contact N` (the Nth contact,
-//! from 1), `edit-contact`, `new-contact`, `back`, `details N` (the Nth
-//! recent call), `fake-incoming NUMBER` and `fake-call NUMBER STATE`
+//! from 1), `edit-contact`, `new-contact`, `save-contact` (presses Save on
+//! the page either of them opened), `back`, `details N` (the Nth recent
+//! call), `fake-incoming NUMBER` and `fake-call NUMBER STATE`
 //! (a call shown without the agent: dialing, active or ended),
 //! `emergency` (the emergency page), `shot PATH` and `quit`.
 
@@ -21,6 +22,7 @@ pub enum Step {
     OpenContact(usize),
     EditContact,
     NewContact,
+    SaveContact,
     Back,
     Details(usize),
     FakeIncoming(String),
@@ -63,6 +65,7 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
             "open-contact" => Step::OpenContact(index()?),
             "edit-contact" => Step::EditContact,
             "new-contact" => Step::NewContact,
+            "save-contact" => Step::SaveContact,
             "back" => Step::Back,
             "details" => Step::Details(index()?),
             "fake-incoming" if !arg.is_empty() => Step::FakeIncoming(arg.into()),
@@ -97,19 +100,22 @@ mod tests {
     #[test]
     fn parses_every_step() {
         let s = parse(
-            "wait 0.5; tab keypad; type 2025; open-contact 2\nedit-contact; new-contact; back;
+            "wait 0.5; tab keypad; type 2025; open-contact 2\nedit-contact; new-contact; save-contact; back;
              details 1; fake-incoming +12025550100; fake-call +12025550101 active; emergency;
              shot /tmp/x.png; quit",
         )
         .unwrap();
-        assert_eq!(s.len(), 13);
+        assert_eq!(s.len(), 14);
         assert_eq!(s[0], Step::Wait(Duration::from_millis(500)));
         assert_eq!(s[1], Step::Tab("keypad".into()));
         assert_eq!(s[2], Step::Type("2025".into()));
         assert_eq!(s[3], Step::OpenContact(2));
-        assert_eq!(s[9], Step::FakeCall("+12025550101".into(), "active".into()));
-        assert_eq!(s[11], Step::Shot("/tmp/x.png".into()));
-        assert_eq!(s[12], Step::Quit);
+        assert_eq!(
+            s[10],
+            Step::FakeCall("+12025550101".into(), "active".into())
+        );
+        assert_eq!(s[12], Step::Shot("/tmp/x.png".into()));
+        assert_eq!(s[13], Step::Quit);
     }
 
     #[test]
