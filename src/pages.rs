@@ -2,7 +2,7 @@
 //! Pages pushed over the tabs: a contact, the contact editor, the call
 //! details for a number, and the block list.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -311,6 +311,7 @@ impl Ui {
         let name_group = adw::PreferencesGroup::new();
         let name = adw::EntryRow::builder().title("Name").build();
         name.set_text(&contact.name);
+        touch_cursor(&name);
         name_group.add(&name);
         let star = adw::SwitchRow::builder()
             .title("Favorite")
@@ -336,6 +337,7 @@ impl Ui {
                 if let Some(p) = p {
                     row.set_text(&p.number);
                 }
+                touch_cursor(&row);
                 let kind = gtk::DropDown::from_strings(&labels);
                 kind.set_valign(gtk::Align::Center);
                 kind.add_css_class("flat");
@@ -387,6 +389,7 @@ impl Ui {
                 if let Some(e) = e {
                     row.set_text(&e.address);
                 }
+                touch_cursor(&row);
                 group.add(&row);
                 rows.borrow_mut().push(row);
             })
@@ -400,6 +403,7 @@ impl Ui {
         let note_group = adw::PreferencesGroup::builder().title("Note").build();
         let note = adw::EntryRow::builder().title("Note").build();
         note.set_text(&contact.note);
+        touch_cursor(&note);
         note_group.add(&note);
         content.append(&note_group);
 
@@ -719,4 +723,144 @@ pub(crate) fn copy_on_long_press(ui: &Rc<Ui>, row: &adw::ActionRow, raw: &str) {
     }
     drag.connect_cancel(move |_, _| stop());
     row.add_controller(drag);
+}
+
+/// Lets a finger put the cursor anywhere in an entry row. A tap beside the
+/// text moves it to the nearest place in it: AdwEntryRow only takes the focus.
+/// The drop under the cursor can be dragged, see `drag_drop`.
+fn touch_cursor(row: &adw::EntryRow) {
+    let Some(text) = row.delegate().and_downcast::<gtk::Text>() else {
+        return;
+    };
+    let tap = gtk::GestureClick::builder()
+        .touch_only(true)
+        .propagation_phase(gtk::PropagationPhase::Capture)
+        .build();
+    let t = text.downgrade();
+    tap.connect_pressed(move |g, _, x, y| {
+        let (Some(row), Some(text)) = (g.widget(), t.upgrade()) else {
+            return;
+        };
+        // Only the row around the text, not the text or a button. The press
+        // isn't claimed, so the row still takes the focus.
+        let around = row
+            .pick(x, y, gtk::PickFlags::DEFAULT)
+            .is_some_and(|w| text.is_ancestor(&w));
+        let p = gtk::graphene::Point::new(x as f32, y as f32);
+        if let (true, Some(p)) = (around, row.compute_point(&text, &p)) {
+            finish_word(&text);
+            text.set_position(nearest(cursor_places(&text), f64::from(p.x())));
+        }
+    });
+    row.add_controller(tap);
+
+    // GTK makes the drops at the first touch.
+    let children = text.observe_children();
+    children.connect_items_changed(|list, at, _, added| {
+        for w in (at..at + added).filter_map(|i| list.item(i).and_downcast::<gtk::Widget>()) {
+            if w.css_name() == "cursor-handle" {
+                w.connect_realize(drag_drop);
+                if w.is_realized() {
+                    drag_drop(&w);
+                }
+            }
+        }
+    });
+    // The list only reports while something holds it.
+    row.connect_destroy(move |_| {
+        let _ = &children;
+    });
+}
+
+/// Moves the cursor with a finger on its drop. The drop is a surface of its
+/// own that takes no input, but Hyprland 0.57 sends it the touch anyway and
+/// GTK doesn't listen there. With a compositor that sends the touch to the
+/// window, GTK moves the cursor itself and nothing arrives here.
+fn drag_drop(drop: &gtk::Widget) {
+    let Some(surface) = drop
+        .dynamic_cast_ref::<gtk::Native>()
+        .and_then(|n| n.surface())
+    else {
+        return;
+    };
+    let drop = drop.downgrade();
+    // Finger x minus cursor x, while a drag is on.
+    let grab = Cell::new(None::<f64>);
+    surface.connect_event(move |_, event| {
+        use gtk::gdk::EventType;
+        let Some(drop) = drop.upgrade() else {
+            return false;
+        };
+        let Some(text) = drop.parent().and_downcast::<gtk::Text>() else {
+            return false;
+        };
+        let x = event.position().map_or(0.0, |(x, _)| x);
+        match (event.event_type(), grab.get()) {
+            // Not the drops at the ends of a selection.
+            (EventType::TouchBegin, _) => {
+                // A drop hidden during a drag never gets the end of it.
+                grab.set(None);
+                if !drop.has_css_class("insertion-cursor") {
+                    return false;
+                }
+                finish_word(&text);
+                grab.set(Some(x - cursor_x(&text, text.position())));
+            }
+            (EventType::TouchUpdate, Some(from)) => {
+                let at = nearest(cursor_places(&text), x - from);
+                if at != text.position() {
+                    text.set_position(at);
+                }
+            }
+            (EventType::TouchEnd | EventType::TouchCancel, Some(_)) => grab.set(None),
+            _ => return false,
+        }
+        true
+    });
+}
+
+/// Asks the keyboard to end the word it is still composing, as GTK does on a
+/// press in the text. GTK has no call for it, but every cursor move does it,
+/// also one by 0.
+fn finish_word(text: &gtk::Text) {
+    text.emit_move_cursor(gtk::MovementStep::LogicalPositions, 0, false);
+}
+
+fn cursor_x(text: &gtk::Text, position: i32) -> f64 {
+    f64::from(text.compute_cursor_extents(position as usize).0.x())
+}
+
+/// The x of the cursor at every position in the text, from 0.
+fn cursor_places(text: &gtk::Text) -> impl Iterator<Item = f64> + '_ {
+    (0..=i32::from(text.text_length())).map(|i| cursor_x(text, i))
+}
+
+/// The position whose cursor is nearest to `x`. In right-to-left text the
+/// places run from right to left.
+fn nearest(places: impl Iterator<Item = f64>, x: f64) -> i32 {
+    places
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (a - x).abs().total_cmp(&(b - x).abs()))
+        .map_or(0, |(i, _)| i as i32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nearest;
+
+    #[test]
+    fn nearest_cursor_place() {
+        let at = |places: &[f64], x| nearest(places.iter().copied(), x);
+        let ltr = [0.0, 9.0, 18.0, 27.0];
+        assert_eq!(at(&ltr, -4.0), 0);
+        assert_eq!(at(&ltr, 4.0), 0);
+        assert_eq!(at(&ltr, 5.0), 1);
+        assert_eq!(at(&ltr, 300.0), 3);
+        let rtl = [27.0, 18.0, 9.0, 0.0];
+        assert_eq!(at(&rtl, -4.0), 3);
+        assert_eq!(at(&rtl, 300.0), 0);
+        // An empty text has one place.
+        assert_eq!(at(&[0.0], -4.0), 0);
+        assert_eq!(at(&[0.0], 300.0), 0);
+    }
 }
