@@ -5,8 +5,11 @@
 
 mod app;
 mod car;
+mod lock;
 mod pages;
 mod script;
+#[cfg(test)]
+mod ui_tests;
 mod util;
 mod views;
 

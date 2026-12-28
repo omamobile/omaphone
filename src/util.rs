@@ -180,6 +180,18 @@ pub fn call_status(state: &str, talked_secs: Option<i64>) -> String {
     }
 }
 
+/// Why a call ended, from its entry in the call log. None: not logged (yet).
+pub fn ended_status(outcome: Option<CallOutcome>) -> &'static str {
+    match outcome {
+        None | Some(CallOutcome::Answered) => "Call ended",
+        Some(CallOutcome::Missed) => "Missed call",
+        Some(CallOutcome::Rejected) => "Call declined",
+        Some(CallOutcome::Blocked) => "Call blocked",
+        Some(CallOutcome::Unanswered) => "Not answered",
+        Some(CallOutcome::Failed) => "Call failed",
+    }
+}
+
 /// An input event, reduced to what decides whether the last input was touch.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum InputEvent {
@@ -352,6 +364,17 @@ mod tests {
         assert_eq!(call_status("active", Some(65)), "1:05");
         assert_eq!(call_status("terminated", None), "Call ended");
         assert_eq!(call_status("weird", None), "Connecting…");
+    }
+
+    #[test]
+    fn ended_calls_say_why() {
+        assert_eq!(ended_status(None), "Call ended");
+        assert_eq!(ended_status(Some(CallOutcome::Answered)), "Call ended");
+        assert_eq!(ended_status(Some(CallOutcome::Missed)), "Missed call");
+        assert_eq!(ended_status(Some(CallOutcome::Rejected)), "Call declined");
+        assert_eq!(ended_status(Some(CallOutcome::Blocked)), "Call blocked");
+        assert_eq!(ended_status(Some(CallOutcome::Unanswered)), "Not answered");
+        assert_eq!(ended_status(Some(CallOutcome::Failed)), "Call failed");
     }
 
     #[test]

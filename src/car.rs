@@ -16,6 +16,7 @@ use omatel_api::CallInfo;
 use omatel_contacts::number;
 
 use crate::app::{build_dialpad, Ui};
+use crate::lock::{self, LockProbe};
 use crate::util;
 use crate::views::{avatar, clear_box};
 
@@ -81,11 +82,72 @@ pub struct WindowSet {
     pub car: bool,
 }
 
-impl WindowSet {
-    #[cfg(test)]
-    pub fn keep_running(self) -> bool {
-        self.phone || self.car
+/// The window an action came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Phone,
+    Car,
+}
+
+/// What pressing Call does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialStep {
+    /// Fill in the last number dialled.
+    Redial,
+    /// Show the emergency warning; nothing is placed.
+    Emergency,
+    /// Refused: the phone is locked.
+    Unlock,
+    /// The agent isn't running.
+    Unavailable,
+    Place,
+}
+
+/// Decide what Call does. While the phone is locked the car window places
+/// no calls and doesn't bring back the last number (that's call history).
+/// The emergency warning always shows.
+pub fn dial_step(
+    from: Origin,
+    empty: bool,
+    emergency: bool,
+    locked: bool,
+    available: bool,
+) -> DialStep {
+    if emergency {
+        DialStep::Emergency
+    } else if from == Origin::Car && locked {
+        DialStep::Unlock
+    } else if empty {
+        DialStep::Redial
+    } else if !available {
+        DialStep::Unavailable
+    } else {
+        DialStep::Place
     }
+}
+
+/// Where an error shows: the window it came from, unless that was the car
+/// window and it has closed since.
+pub fn error_window(from: Origin, car_open: bool) -> Origin {
+    if car_open {
+        from
+    } else {
+        Origin::Phone
+    }
+}
+
+/// The windows an incoming call must be on.
+pub fn windows_for_incoming(car_open: bool) -> WindowSet {
+    WindowSet {
+        phone: true,
+        car: car_open,
+    }
+}
+
+/// Whether a call still needs a window to hang it up from: one that isn't
+/// over, or one the agent is just being asked to place.
+pub fn call_needs_window<'a>(calls: impl IntoIterator<Item = &'a CallInfo>, dialing: u32) -> bool {
+    dialing > 0 || calls.into_iter().any(|c| !c.is_ended())
 }
 
 /// Whether this command line should present the phone window.
@@ -143,6 +205,7 @@ pub fn caller_heading(
 /// closing it does not tear down the phone window's shared state.
 pub struct CarWindow {
     pub window: adw::ApplicationWindow,
+    pub toasts: adw::ToastOverlay,
     pub banner: adw::Banner,
     pub top: gtk::Stack,
     pub views: adw::ViewStack,
@@ -194,19 +257,54 @@ impl Ui {
             car_win.set_application(Some(&self.app));
             self.car_open.set(true);
         }
+        self.watch_lock();
         self.refresh_car();
         self.sync_car_call();
         car_win.present();
         tracing::info!("car window opened");
     }
 
+    /// Follow the phone's lock while the car window is open.
+    fn watch_lock(self: &Rc<Self>) {
+        if self.lock_watched.replace(true) {
+            return;
+        }
+        self.set_locked(self.fake_lock.get().unwrap_or(true));
+        let ui = self.clone();
+        glib::spawn_future_local(async move {
+            let probe = LockProbe::new().await;
+            while ui.car_open.get() {
+                let on = probe.locked().await;
+                ui.set_locked(ui.fake_lock.get().unwrap_or(on));
+                glib::timeout_future(lock::POLL).await;
+            }
+            ui.lock_watched.set(false);
+        });
+    }
+
+    pub(crate) fn set_locked(self: &Rc<Self>, on: bool) {
+        if self.locked.replace(on) == on {
+            return;
+        }
+        tracing::info!(on, "car window: phone locked");
+        if on {
+            self.car_set_dial_text("");
+        }
+        self.refresh_car();
+    }
+
     /// Hide the car window. The phone window is left as it is; if it is
-    /// also closed, GtkApplication quits.
+    /// also closed, GtkApplication quits, unless a call is still on: then
+    /// the phone window comes up first, so there is a way to hang up.
     pub fn close_car_window(self: &Rc<Self>) {
         let Some(car) = self.car.borrow().as_ref().map(|c| c.window.clone()) else {
             return;
         };
-        if self.car_open.replace(false) {
+        if self.car_open.get() {
+            if call_needs_window(self.calls.borrow().values(), self.dialing.get()) {
+                self.present_phone();
+            }
+            self.car_open.set(false);
             car.set_visible(false);
             self.app.remove_window(&car);
             tracing::info!("car window closed");
@@ -226,6 +324,10 @@ impl Ui {
 
     fn refresh_car_favorites(self: &Rc<Self>, car: &CarWindow) {
         clear_box(&car.favorites);
+        if self.locked.get() {
+            car.favorites.append(&car_locked());
+            return;
+        }
         let book = self.book.borrow();
         let mut starred = book.starred();
         if let Some(log) = &self.log {
@@ -274,8 +376,8 @@ impl Ui {
             let ui = self.clone();
             let first = c.phones.first().map(|p| p.number.clone());
             tile.connect_clicked(move |_| match &first {
-                Some(n) => ui.dial(n),
-                None => ui.toast("No number to call"),
+                Some(n) => ui.dial_from(Origin::Car, n),
+                None => ui.toast_in(Origin::Car, "No number to call"),
             });
             flow.append(&tile);
         }
@@ -284,6 +386,10 @@ impl Ui {
 
     fn refresh_car_recents(self: &Rc<Self>, car: &CarWindow) {
         clear_box(&car.recents);
+        if self.locked.get() {
+            car.recents.append(&car_locked());
+            return;
+        }
         let calls = self
             .log
             .as_ref()
@@ -310,7 +416,7 @@ impl Ui {
             let row = car_recent_row(&title, icon, warn, word, &when);
             let ui = self.clone();
             let n = c.raw_number.clone();
-            row.connect_clicked(move |_| ui.dial(&n));
+            row.connect_clicked(move |_| ui.dial_from(Origin::Car, &n));
             list.append(&row);
         }
         car.recents.append(&list);
@@ -353,15 +459,13 @@ impl Ui {
                         &self.book.borrow(),
                         &self.region,
                     );
-                    let talked = (c.answered_ms > 0).then(|| crate::app::talked_secs(c));
-                    car.call_status
-                        .set_text(&util::call_status(&c.state, talked));
+                    car.call_status.set_text(&self.status_text(c));
                     let live = !c.is_ended();
                     car.hangup.set_sensitive(live);
                     car.mute.set_sensitive(live);
                     car.speaker.set_sensitive(live);
                     car.keypad.set_sensitive(c.state == "active");
-                    if !live {
+                    if c.state != "active" {
                         car.keypad.set_active(false);
                     }
                 }
@@ -523,10 +627,16 @@ impl CarWindow {
             .child(&dtmf_box)
             .transition_type(gtk::RevealerTransitionType::SlideUp)
             .build();
-        let controls = gtk::Box::new(gtk::Orientation::Vertical, 16);
+        let audio = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(24)
+            .halign(gtk::Align::Center)
+            .homogeneous(true)
+            .build();
 
         let car = CarWindow {
             window: window.clone(),
+            toasts: adw::ToastOverlay::new(),
             banner: banner.clone(),
             top: gtk::Stack::builder()
                 .transition_type(gtk::StackTransitionType::Crossfade)
@@ -602,7 +712,7 @@ impl CarWindow {
             &keypad_box,
             &hangup,
             &dtmf,
-            &controls,
+            &audio,
         );
         let emergency_page = build_car_emergency(ui);
 
@@ -611,19 +721,17 @@ impl CarWindow {
         car.top.add_named(&call_page, Some("call"));
         car.top.add_named(&emergency_page, Some("emergency"));
         car.top.set_visible_child_name("main");
-        window.set_content(Some(&car.top));
+        car.toasts.set_child(Some(&car.top));
+        window.set_content(Some(&car.toasts));
 
         let ui_close = ui.clone();
-        window.connect_close_request(move |w| {
-            ui_close.car_open.set(false);
-            w.set_visible(false);
-            ui_close.app.remove_window(w);
-            tracing::info!("car window closed");
+        window.connect_close_request(move |_| {
+            ui_close.close_car_window();
             glib::Propagation::Stop
         });
 
         let ui_ans = ui.clone();
-        answer.connect_clicked(move |_| ui_ans.answer());
+        answer.connect_clicked(move |_| ui_ans.answer(Origin::Car));
         let ui_dec = ui.clone();
         decline.connect_clicked(move |_| ui_dec.decline(None));
         let ui_hang = ui.clone();
@@ -643,12 +751,11 @@ impl CarWindow {
             }
             ui_spk.user_set_speaker(b.is_active());
         });
-        let controls_c = controls.clone();
         let dtmf_c = dtmf.clone();
         keypad.connect_toggled(move |b| {
             let on = b.is_active();
             dtmf_c.set_reveal_child(on);
-            controls_c.set_visible(!on);
+            audio.set_visible(!on);
         });
 
         let ui_dtmf = ui.clone();
@@ -663,7 +770,7 @@ impl CarWindow {
                 .as_ref()
                 .map(|c| c.dial_text.borrow().clone())
                 .unwrap_or_default();
-            ui_call.dial(&t);
+            ui_call.dial_from(Origin::Car, &t);
         });
 
         car
@@ -791,7 +898,7 @@ fn build_car_active(
     keypad_box: &gtk::Box,
     hangup: &gtk::Button,
     dtmf: &gtk::Revealer,
-    controls: &gtk::Box,
+    audio: &gtk::Box,
 ) -> gtk::Box {
     let page = gtk::Box::new(gtk::Orientation::Horizontal, 24);
     page.add_css_class("incall-page");
@@ -809,22 +916,20 @@ fn build_car_active(
     left.append(number);
     left.append(status);
 
-    let toggles = gtk::Box::builder()
-        .orientation(gtk::Orientation::Horizontal)
-        .spacing(24)
-        .halign(gtk::Align::Center)
-        .homogeneous(true)
-        .build();
-    toggles.append(mute_box);
-    toggles.append(speaker_box);
-    toggles.append(keypad_box);
-    controls.append(&toggles);
-    controls.append(hangup);
+    audio.append(mute_box);
+    audio.append(speaker_box);
+    // The keypad takes the place of Mute and Speaker only: this row stays.
+    let always = gtk::Box::new(gtk::Orientation::Horizontal, 16);
+    hangup.set_hexpand(true);
+    hangup.set_valign(gtk::Align::Start);
+    always.append(keypad_box);
+    always.append(hangup);
 
     let right = gtk::Box::new(gtk::Orientation::Vertical, 12);
     right.set_valign(gtk::Align::Center);
     right.append(dtmf);
-    right.append(controls);
+    right.append(audio);
+    right.append(&always);
 
     page.append(&left);
     page.append(&right);
@@ -884,6 +989,14 @@ fn car_scrolled(child: &impl IsA<gtk::Widget>) -> gtk::ScrolledWindow {
         .child(&clamp)
         .vexpand(true)
         .build()
+}
+
+fn car_locked() -> gtk::Box {
+    car_empty(
+        "system-lock-screen-symbolic",
+        "Phone is locked",
+        "Unlock your phone to see this and to call. You can still answer calls here.",
+    )
 }
 
 fn car_empty(icon: &str, title: &str, body: &str) -> gtk::Box {
@@ -1080,30 +1193,73 @@ mod tests {
         assert_eq!(CarPage::Call.stack_name(), "call");
     }
 
-    #[test]
-    fn two_window_lifecycle_keeps_process_alive() {
-        let mut s = WindowSet::default();
-        assert!(!s.keep_running());
-        s.phone = true;
-        assert!(s.phone && !s.car && s.keep_running());
-        s.car = true;
-        assert!(s.phone && s.car && s.keep_running());
-        s.phone = false;
-        assert!(!s.phone && s.car && s.keep_running());
-        s.car = false;
-        assert!(!s.keep_running());
+    fn call(state: &str) -> CallInfo {
+        CallInfo {
+            id: format!("test/{state}"),
+            number: "+12025550100".into(),
+            name: String::new(),
+            direction: "outgoing".into(),
+            state: state.into(),
+            started_ms: 0,
+            answered_ms: 0,
+        }
     }
 
     #[test]
-    fn closing_car_does_not_close_phone() {
-        let mut s = WindowSet {
-            phone: true,
-            car: true,
-        };
-        s.car = false;
-        assert!(s.phone && !s.car && s.keep_running());
-        s.phone = false;
-        assert!(!s.keep_running());
+    fn a_call_that_is_not_over_needs_a_window() {
+        assert!(!call_needs_window(&[], 0));
+        assert!(!call_needs_window(&[call("terminated")], 0));
+        for s in [
+            "dialing",
+            "ringing-out",
+            "ringing-in",
+            "active",
+            "held",
+            "waiting",
+        ] {
+            assert!(call_needs_window(&[call("terminated"), call(s)], 0), "{s}");
+        }
+        assert!(call_needs_window(&[], 1));
+    }
+
+    #[test]
+    fn incoming_calls_always_show_on_the_phone() {
+        for car in [false, true] {
+            assert_eq!(windows_for_incoming(car), WindowSet { phone: true, car });
+        }
+    }
+
+    #[test]
+    fn errors_show_where_the_call_came_from() {
+        assert_eq!(error_window(Origin::Car, true), Origin::Car);
+        assert_eq!(error_window(Origin::Phone, true), Origin::Phone);
+        assert_eq!(error_window(Origin::Car, false), Origin::Phone);
+    }
+
+    #[test]
+    fn a_locked_phone_blocks_calls_from_the_car_only() {
+        use DialStep::*;
+        let step = dial_step;
+        for empty in [false, true] {
+            assert_eq!(step(Origin::Car, empty, false, true, true), Unlock);
+        }
+        assert_eq!(step(Origin::Phone, false, false, true, true), Place);
+        assert_eq!(step(Origin::Phone, true, false, true, true), Redial);
+        assert_eq!(step(Origin::Car, false, false, false, true), Place);
+        assert_eq!(step(Origin::Car, true, false, false, true), Redial);
+        assert_eq!(step(Origin::Car, false, false, false, false), Unavailable);
+    }
+
+    #[test]
+    fn the_emergency_warning_always_wins() {
+        for from in [Origin::Phone, Origin::Car] {
+            for (locked, up) in [(false, false), (false, true), (true, false), (true, true)] {
+                assert_eq!(
+                    dial_step(from, false, true, locked, up),
+                    DialStep::Emergency
+                );
+            }
+        }
     }
 
     #[test]
@@ -1120,7 +1276,6 @@ mod tests {
                 car: true
             }
         );
-        assert!(s.keep_running());
     }
 
     #[test]
@@ -1150,38 +1305,6 @@ mod tests {
                 car: true
             }
         );
-    }
-
-    #[test]
-    fn dbus_actions_toggle_car_on_running_phone() {
-        let mut s = WindowSet {
-            phone: true,
-            car: false,
-        };
-        s.car = true;
-        assert!(s.phone && s.car);
-        s.car = false;
-        assert!(s.phone && !s.car && s.keep_running());
-        // Second --car on a running instance focuses car; phone stays.
-        s.car = true;
-        assert!(s.phone && s.car);
-        // A later launch without --car focuses the phone; car stays.
-        s.phone = true;
-        assert!(s.phone && s.car);
-    }
-
-    #[test]
-    fn call_state_syncs_to_both_windows() {
-        let apply = |state: Option<&str>| -> (CarPage, CarPage) {
-            let p = car_page_for_call(state, false);
-            (p, p)
-        };
-        assert_eq!(
-            apply(Some("ringing-in")),
-            (CarPage::Incoming, CarPage::Incoming)
-        );
-        assert_eq!(apply(Some("active")), (CarPage::Call, CarPage::Call));
-        assert_eq!(apply(None), (CarPage::Tabs, CarPage::Tabs));
     }
 
     #[test]

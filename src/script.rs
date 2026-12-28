@@ -10,7 +10,9 @@
 //! `fake-incoming NUMBER` and `fake-call NUMBER STATE` (a call shown
 //! without the agent: dialing, active or ended), `emergency` (the
 //! emergency page), `car` (open the car window), `car-tab
-//! favorites|recents|dialpad`, `close-car`, `shot PATH` and `quit`.
+//! favorites|recents|dialpad`, `car-keypad` (the in-call touch tones), `lock` and
+//! `unlock` (what the car window takes the phone to be), `close-car`,
+//! `shot PATH` and `quit`.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -30,6 +32,8 @@ pub enum Step {
     Emergency,
     Car,
     CarTab(String),
+    CarKeypad,
+    Lock(bool),
     CloseCar,
     Shot(PathBuf),
     Quit,
@@ -88,6 +92,9 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
             }
             "emergency" => Step::Emergency,
             "car" => Step::Car,
+            "car-keypad" => Step::CarKeypad,
+            "lock" => Step::Lock(true),
+            "unlock" => Step::Lock(false),
             "close-car" => Step::CloseCar,
             "car-tab" if arg == "keypad" => Step::CarTab("dialpad".into()),
             "car-tab" if CAR_TABS.contains(&arg) => Step::CarTab(arg.into()),
@@ -115,10 +122,10 @@ mod tests {
         let s = parse(
             "wait 0.5; tab keypad; type 2025; open-contact 2\nedit-contact; new-contact; back;
              details 1; fake-incoming +12025550100; fake-call +12025550101 active; emergency;
-             car; car-tab recents; close-car; shot /tmp/x.png; quit",
+             car; car-tab recents; close-car; lock; unlock; car-keypad; shot /tmp/x.png; quit",
         )
         .unwrap();
-        assert_eq!(s.len(), 16);
+        assert_eq!(s.len(), 19);
         assert_eq!(s[0], Step::Wait(Duration::from_millis(500)));
         assert_eq!(s[1], Step::Tab("keypad".into()));
         assert_eq!(s[2], Step::Type("2025".into()));
@@ -127,8 +134,11 @@ mod tests {
         assert_eq!(s[11], Step::Car);
         assert_eq!(s[12], Step::CarTab("recents".into()));
         assert_eq!(s[13], Step::CloseCar);
-        assert_eq!(s[14], Step::Shot("/tmp/x.png".into()));
-        assert_eq!(s[15], Step::Quit);
+        assert_eq!(s[14], Step::Lock(true));
+        assert_eq!(s[15], Step::Lock(false));
+        assert_eq!(s[16], Step::CarKeypad);
+        assert_eq!(s[17], Step::Shot("/tmp/x.png".into()));
+        assert_eq!(s[18], Step::Quit);
         assert_eq!(
             parse("car-tab keypad").unwrap(),
             vec![Step::CarTab("dialpad".into())]

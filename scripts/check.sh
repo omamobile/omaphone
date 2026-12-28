@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # The checks to run before every commit: US spelling, formatting, clippy with warnings
-# as errors, and the tests. Pass --fix to let rustfmt
+# as errors, and the tests (with OMAPHONE_UI_TESTS=1, for a container or
+# VM, also the ones that open windows). Pass --fix to let rustfmt
 # and clippy apply their fixes first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -18,4 +19,11 @@ echo "== clippy"
 cargo clippy --all-targets --locked -- -D warnings
 echo "== test"
 cargo test --locked
+echo "== window tests"
+# They run a headless Weston, so only where that is asked for.
+if [ "${OMAPHONE_UI_TESTS:-}" = 1 ]; then
+  scripts/ui-tests.sh
+else
+  echo "skipped: run with OMAPHONE_UI_TESTS=1 in a container or VM"
+fi
 echo "CHECK PASS"
