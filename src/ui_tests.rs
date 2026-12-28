@@ -571,6 +571,8 @@ fn the_keypad_keeps_end_call_and_itself_on_screen() {
     }
     keypad.set_active(false);
     assert!(mute.is_mapped());
+    run_for(600);
+    assert_eq!(win.height(), 480, "swapping the two must not grow the window");
 }
 
 #[test]

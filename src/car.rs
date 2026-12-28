@@ -618,9 +618,11 @@ impl CarWindow {
             .build();
         let dtmf_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
         dtmf_box.append(&dtmf_digits);
+        // No slide: Mute and Speaker come back at once, and the two together
+        // don't fit in 480px.
         let dtmf = gtk::Revealer::builder()
             .child(&dtmf_box)
-            .transition_type(gtk::RevealerTransitionType::SlideUp)
+            .transition_type(gtk::RevealerTransitionType::None)
             .build();
         let audio = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
