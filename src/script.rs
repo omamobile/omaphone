@@ -6,7 +6,8 @@
 //! Steps: `wait SECONDS`, `tab favorites|recents|contacts|keypad`,
 //! `type DIGITS` (into the dialpad, or the car dialpad after `car`),
 //! `open-contact N` (the Nth contact, from 1), `edit-contact`,
-//! `new-contact`, `back`, `details N` (the Nth recent call),
+//! `new-contact`, `save-contact` (presses Save on the page either of them
+//! opened), `back`, `details N` (the Nth recent call),
 //! `fake-incoming NUMBER` and `fake-call NUMBER STATE` (a call shown
 //! without the agent: dialing, active or ended), `emergency` (the
 //! emergency page), `car` (open the car window), `car-tab
@@ -25,6 +26,7 @@ pub enum Step {
     OpenContact(usize),
     EditContact,
     NewContact,
+    SaveContact,
     Back,
     Details(usize),
     FakeIncoming(String),
@@ -73,6 +75,7 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
             "open-contact" => Step::OpenContact(index()?),
             "edit-contact" => Step::EditContact,
             "new-contact" => Step::NewContact,
+            "save-contact" => Step::SaveContact,
             "back" => Step::Back,
             "details" => Step::Details(index()?),
             "fake-incoming" if !arg.is_empty() => Step::FakeIncoming(arg.into()),
@@ -120,25 +123,28 @@ mod tests {
     #[test]
     fn parses_every_step() {
         let s = parse(
-            "wait 0.5; tab keypad; type 2025; open-contact 2\nedit-contact; new-contact; back;
+            "wait 0.5; tab keypad; type 2025; open-contact 2\nedit-contact; new-contact; save-contact; back;
              details 1; fake-incoming +12025550100; fake-call +12025550101 active; emergency;
              car; car-tab recents; close-car; lock; unlock; car-keypad; shot /tmp/x.png; quit",
         )
         .unwrap();
-        assert_eq!(s.len(), 19);
+        assert_eq!(s.len(), 20);
         assert_eq!(s[0], Step::Wait(Duration::from_millis(500)));
         assert_eq!(s[1], Step::Tab("keypad".into()));
         assert_eq!(s[2], Step::Type("2025".into()));
         assert_eq!(s[3], Step::OpenContact(2));
-        assert_eq!(s[9], Step::FakeCall("+12025550101".into(), "active".into()));
-        assert_eq!(s[11], Step::Car);
-        assert_eq!(s[12], Step::CarTab("recents".into()));
-        assert_eq!(s[13], Step::CloseCar);
-        assert_eq!(s[14], Step::Lock(true));
-        assert_eq!(s[15], Step::Lock(false));
-        assert_eq!(s[16], Step::CarKeypad);
-        assert_eq!(s[17], Step::Shot("/tmp/x.png".into()));
-        assert_eq!(s[18], Step::Quit);
+        assert_eq!(
+            s[10],
+            Step::FakeCall("+12025550101".into(), "active".into())
+        );
+        assert_eq!(s[12], Step::Car);
+        assert_eq!(s[13], Step::CarTab("recents".into()));
+        assert_eq!(s[14], Step::CloseCar);
+        assert_eq!(s[15], Step::Lock(true));
+        assert_eq!(s[16], Step::Lock(false));
+        assert_eq!(s[17], Step::CarKeypad);
+        assert_eq!(s[18], Step::Shot("/tmp/x.png".into()));
+        assert_eq!(s[19], Step::Quit);
         assert_eq!(
             parse("car-tab keypad").unwrap(),
             vec![Step::CarTab("dialpad".into())]
