@@ -562,12 +562,7 @@ impl CarWindow {
             .build();
         let call_button = gtk::Button::builder()
             .label("Call")
-            .css_classes([
-                "suggested-action",
-                "pill",
-                "car-action-huge",
-                "car-side-call",
-            ])
+            .css_classes(["car-go", "pill", "car-action-huge", "car-side-call"])
             .tooltip_text("Call")
             .halign(gtk::Align::Fill)
             .valign(gtk::Align::Fill)
@@ -587,7 +582,7 @@ impl CarWindow {
         let answer = labeled_action(
             "call-start-symbolic",
             "Answer",
-            &["suggested-action", "pill", "car-action-huge"],
+            &["car-go", "pill", "car-action-huge"],
         );
         let decline = labeled_action(
             "call-stop-symbolic",

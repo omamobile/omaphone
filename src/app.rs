@@ -85,6 +85,7 @@ window.car-window .car-side-call { min-width: 120px; min-height: 88px; }
 window.car-window .car-tabs { min-height: 48px; }
 window.car-window .incall-toggle { min-width: 64px; min-height: 64px; }
 window.car-window .incall-page { padding: 8px; }
+window.car-window .car-go { background-color: @success_bg_color; color: @success_fg_color; }
 ";
 
 pub fn run() -> glib::ExitCode {
