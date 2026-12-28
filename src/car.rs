@@ -618,12 +618,7 @@ impl CarWindow {
             .build();
         let dtmf_box = gtk::Box::new(gtk::Orientation::Vertical, 8);
         dtmf_box.append(&dtmf_digits);
-        // No slide: Mute and Speaker come back at once, and the two together
-        // don't fit in 480px.
-        let dtmf = gtk::Revealer::builder()
-            .child(&dtmf_box)
-            .transition_type(gtk::RevealerTransitionType::None)
-            .build();
+        dtmf_box.set_visible(false);
         let audio = gtk::Box::builder()
             .orientation(gtk::Orientation::Horizontal)
             .spacing(24)
@@ -708,7 +703,7 @@ impl CarWindow {
             &speaker_box,
             &keypad_box,
             &hangup,
-            &dtmf,
+            &dtmf_box,
             &audio,
         );
         let emergency_page = build_car_emergency(ui);
@@ -748,10 +743,12 @@ impl CarWindow {
             }
             ui_spk.user_set_speaker(b.is_active());
         });
-        let dtmf_c = dtmf.clone();
+        // Swapped at once, not with a slide: the two together don't fit in
+        // 480px, and the window would grow.
+        let pad_box = dtmf_box.clone();
         keypad.connect_toggled(move |b| {
             let on = b.is_active();
-            dtmf_c.set_reveal_child(on);
+            pad_box.set_visible(on);
             audio.set_visible(!on);
         });
 
@@ -894,7 +891,7 @@ fn build_car_active(
     speaker_box: &gtk::Box,
     keypad_box: &gtk::Box,
     hangup: &gtk::Button,
-    dtmf: &gtk::Revealer,
+    dtmf: &gtk::Box,
     audio: &gtk::Box,
 ) -> gtk::Box {
     let page = gtk::Box::new(gtk::Orientation::Horizontal, 24);
