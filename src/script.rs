@@ -9,7 +9,7 @@
 //! the page either of them opened), `back`, `details N` (the Nth recent
 //! call), `fake-incoming NUMBER` and `fake-call NUMBER STATE`
 //! (a call shown without the agent: dialing, active or ended),
-//! `emergency` (the emergency page), `shot PATH` and `quit`.
+//! `tap-hang-up`, `emergency` (the emergency page), `shot PATH` and `quit`.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -27,6 +27,7 @@ pub enum Step {
     Details(usize),
     FakeIncoming(String),
     FakeCall(String, String),
+    TapHangUp,
     Emergency,
     Shot(PathBuf),
     Quit,
@@ -83,6 +84,7 @@ pub fn parse(text: &str) -> Result<Vec<Step>, String> {
                     }
                 }
             }
+            "tap-hang-up" => Step::TapHangUp,
             "emergency" => Step::Emergency,
             "shot" if !arg.is_empty() => Step::Shot(PathBuf::from(arg)),
             "shot" => return Err("shot: needs a path".into()),
@@ -101,11 +103,11 @@ mod tests {
     fn parses_every_step() {
         let s = parse(
             "wait 0.5; tab keypad; type 2025; open-contact 2\nedit-contact; new-contact; save-contact; back;
-             details 1; fake-incoming +12025550100; fake-call +12025550101 active; emergency;
+             details 1; fake-incoming +12025550100; fake-call +12025550101 active; tap-hang-up; emergency;
              shot /tmp/x.png; quit",
         )
         .unwrap();
-        assert_eq!(s.len(), 14);
+        assert_eq!(s.len(), 15);
         assert_eq!(s[0], Step::Wait(Duration::from_millis(500)));
         assert_eq!(s[1], Step::Tab("keypad".into()));
         assert_eq!(s[2], Step::Type("2025".into()));
@@ -114,8 +116,8 @@ mod tests {
             s[10],
             Step::FakeCall("+12025550101".into(), "active".into())
         );
-        assert_eq!(s[12], Step::Shot("/tmp/x.png".into()));
-        assert_eq!(s[13], Step::Quit);
+        assert_eq!(s[13], Step::Shot("/tmp/x.png".into()));
+        assert_eq!(s[14], Step::Quit);
     }
 
     #[test]
