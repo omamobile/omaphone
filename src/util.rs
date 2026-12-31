@@ -2,6 +2,8 @@
 //! Pure helpers for the Phone app: `tel:` URIs, time and duration text,
 //! and how a call-log entry is drawn. No GTK here, so it is unit tested.
 
+use std::time::Duration;
+
 use chrono::{Datelike, Local, NaiveDateTime, TimeZone};
 use omatel_contacts::number;
 use omatel_store::{CallDirection, CallOutcome};
@@ -191,6 +193,9 @@ pub enum Seen {
 /// Whether a call is over, as far as anyone can tell.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum End {
+    /// Not ended yet, but it was hung up only seconds ago (only shown, the
+    /// agent doesn't say so).
+    Waiting,
     GoesOn,
     Ended,
     Unknown,
@@ -206,9 +211,33 @@ pub fn end_of_call(seen: Seen, missing_before: bool) -> End {
     }
 }
 
+/// How long a call may take to end before it wasn't hung up. Omamobile's
+/// modem service gives a call 12 s; the rest is for the news to get here.
+pub const HANG_UP_IN: Duration = Duration::from_secs(15);
+/// How long the agent may take to answer a hang-up before the page says so.
+pub const SLOW_AFTER: Duration = Duration::from_secs(5);
+
+/// What the page says about a call in doubt. `known` is what the agent last
+/// said about it, `tried` how long ago the try to hang up was made that may
+/// still work.
+pub fn end_to_show(known: Option<End>, hung_up: bool, tried: Option<Duration>) -> Option<End> {
+    let waiting = tried.is_some_and(|t| t < HANG_UP_IN);
+    match known {
+        Some(End::GoesOn) if waiting => Some(End::Waiting),
+        // Worth a word only after a try to hang up.
+        Some(End::GoesOn) => hung_up.then_some(End::GoesOn),
+        None if waiting => tried.filter(|t| *t >= SLOW_AFTER).map(|_| End::Waiting),
+        // Refused, and the agent has said no more yet.
+        None if tried.is_none() => hung_up.then_some(End::GoesOn),
+        None => Some(End::Unknown),
+        known => known,
+    }
+}
+
 /// The line above the red button, for a call in doubt.
 pub fn hangup_note(end: Option<End>) -> &'static str {
     match end {
+        Some(End::Waiting) => "Still hanging up",
         Some(End::GoesOn) => "Not hung up. The other side may still hear you",
         Some(End::Unknown) => "Can't tell if the call has ended. The other side may still hear you",
         Some(End::Ended) | None => "",
@@ -285,6 +314,34 @@ mod tests {
         assert!(hangup_note(None).is_empty());
         for end in [End::GoesOn, End::Unknown] {
             assert!(hangup_note(Some(end)).contains("may still hear you"));
+        }
+        assert_eq!(hangup_note(Some(End::Waiting)), "Still hanging up");
+    }
+
+    #[test]
+    fn slow_to_end_is_not_not_hung_up() {
+        let after = |s| Some(Duration::from_secs(s));
+        let there = Some(End::GoesOn);
+        for s in [0, 5, 14] {
+            assert_eq!(end_to_show(there, true, after(s)), Some(End::Waiting));
+        }
+        assert_eq!(end_to_show(there, true, after(15)), there);
+        // Refused.
+        assert_eq!(end_to_show(there, true, None), there);
+        // Nobody tried to hang up.
+        assert_eq!(end_to_show(there, false, None), None);
+        // No answer at all so far.
+        assert_eq!(end_to_show(None, true, after(4)), None);
+        assert_eq!(end_to_show(None, true, after(5)), Some(End::Waiting));
+        assert_eq!(end_to_show(None, true, after(15)), Some(End::Unknown));
+        // Refused, and nothing else is known.
+        assert_eq!(end_to_show(None, true, None), there);
+        assert_eq!(end_to_show(None, false, None), None);
+        for tried in [None, after(1), after(20)] {
+            assert_eq!(
+                end_to_show(Some(End::Unknown), true, tried),
+                Some(End::Unknown)
+            );
         }
     }
 

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use adw::prelude::*;
 use clap::Parser;
@@ -46,6 +46,7 @@ const EXTRA_CSS: &str = "
 .emergency-title { font-size: 26px; font-weight: 700; }
 .favorite-tile { padding: 10px 4px; border-radius: 16px; }
 .hang-up-note { font-size: 17px; font-weight: 600; color: var(--error-color); }
+.hang-up-note.waiting { color: inherit; }
 .route-note { font-size: 12px; opacity: 0.7; }
 .call-button, .hangup-button { padding: 0; min-width: 76px; min-height: 76px; }
 .incall-toggle { padding: 0; }
@@ -110,17 +111,31 @@ pub fn run() -> glib::ExitCode {
     app.run_with_args(&args)
 }
 
-/// How long the agent may take to answer before that is no answer.
+/// How long the agent may take to say which calls there are.
 const ANSWER_IN: Duration = Duration::from_secs(5);
 /// Between two looks for a call that may have ended.
 const LOOK_AGAIN: Duration = Duration::from_secs(3);
 
 /// A call that wasn't hung up when asked, or that may have ended.
+#[derive(Clone, Default)]
 pub struct Doubt {
+    /// The look for the call that counts; older ones give up.
     turn: u64,
     /// The user tried to hang it up.
     hung_up: bool,
+    /// The try that may still work: when it was made, and its number. A
+    /// refusal of a later one says nothing about it.
+    trying: Option<(Instant, u64)>,
+    /// What the agent last said about the call.
     end: Option<End>,
+    /// The user has left its page. It comes back if the call goes on.
+    left: bool,
+}
+
+impl Doubt {
+    fn tried(&self) -> Option<Duration> {
+        self.trying.map(|(since, _)| since.elapsed())
+    }
 }
 
 /// The widgets of the in-call page.
@@ -139,6 +154,8 @@ pub struct CallPage {
     /// The call wasn't hung up, or nobody can tell.
     pub hangup_note: gtk::Label,
     pub hangup: gtk::Button,
+    /// Leaves the page while nobody can tell about the call.
+    pub leave: gtk::Button,
 }
 
 pub struct IncomingPage {
@@ -194,7 +211,10 @@ pub struct Ui {
     pub shown: RefCell<Option<String>>,
     /// Calls that weren't hung up when asked, or that may have ended.
     pub doubts: RefCell<HashMap<String, Doubt>>,
-    /// Counts the doubts, so that a late answer finds only its own.
+    /// The turn of the newest news of each call: for a list that of the
+    /// question, for a signal that of its arrival. What is older doesn't count.
+    pub heard: RefCell<HashMap<String, u64>>,
+    /// Counts looks, tries and news in their order.
     pub doubt_turn: Cell<u64>,
     /// Calls injected by the test script (no agent behind them).
     pub fake: Cell<bool>,
@@ -335,6 +355,7 @@ impl Ui {
             calls: RefCell::new(HashMap::new()),
             shown: RefCell::new(None),
             doubts: RefCell::default(),
+            heard: RefCell::default(),
             doubt_turn: Cell::new(0),
             fake: Cell::new(false),
             updating: Cell::new(false),
@@ -537,13 +558,24 @@ impl Ui {
             let ui = self.clone();
             let want = cli.incoming.clone();
             glib::spawn_future_local(async move {
-                ui.sync_calls().await;
-                if let Some(id) = want {
-                    if ui.calls.borrow().contains_key(&id) {
-                        *ui.shown.borrow_mut() = Some(id);
+                let show = || {
+                    if let Some(id) = &want {
+                        if ui.calls.borrow().contains_key(id) {
+                            *ui.shown.borrow_mut() = Some(id.clone());
+                        }
                     }
+                    ui.show_current();
+                };
+                // Asked for: also a page that was left, and without waiting
+                // for the agent.
+                for d in ui.doubts.borrow_mut().values_mut() {
+                    d.left = false;
                 }
-                ui.show_current();
+                if !ui.calls.borrow().is_empty() {
+                    show();
+                }
+                ui.sync_calls().await;
+                show();
             });
         }
         self.window.present();
@@ -674,7 +706,7 @@ impl Ui {
                 .map(|c| c.id.clone())
                 .collect();
             for id in ids {
-                self.follow_doubt(id, false);
+                self.follow_doubt(id, false, Duration::ZERO);
             }
             return;
         }
@@ -696,7 +728,9 @@ impl Ui {
         let Some(p) = phone else {
             return;
         };
-        if let Ok(list) = p.list_calls().await {
+        let asked = self.next_turn();
+        if let Ok(mut list) = p.list_calls().await {
+            list.retain(|c| self.is_news(&c.id, asked));
             let missing: Vec<String> = {
                 let mut calls = self.calls.borrow_mut();
                 calls.retain(|_, c| !c.is_ended());
@@ -704,13 +738,18 @@ impl Ui {
                     calls.insert(c.id.clone(), c.clone());
                 }
                 let known = |id: &&String| list.iter().any(|c| c.id == **id);
-                calls.keys().filter(|id| !known(id)).cloned().collect()
+                let gone = |id: &&String| !known(id) && self.is_news(id, asked);
+                calls.keys().filter(gone).cloned().collect()
             };
+            for c in list.iter().filter(|c| !c.is_ended()) {
+                self.heard_of(&c.id, asked);
+            }
             // An agent that has just started lists no call yet: a call
             // missing here has not ended for that.
             if !self.fake.get() {
                 for id in missing {
-                    self.follow_doubt(id, false);
+                    self.heard.borrow_mut().insert(id.clone(), asked);
+                    self.follow_doubt(id, false, Duration::ZERO);
                 }
             }
         }
@@ -727,6 +766,7 @@ impl Ui {
             started_ms: omatel_store::now_ms(),
             answered_ms: 0,
         };
+        self.heard_of(&id, self.next_turn());
         self.calls.borrow_mut().insert(id.clone(), info);
         *self.shown.borrow_mut() = Some(id);
         self.show_current();
@@ -738,6 +778,7 @@ impl Ui {
         let id = info.id.clone();
         let ended = info.is_ended();
         let first = !self.calls.borrow().contains_key(&id);
+        self.heard_of(&id, self.next_turn());
         if ended {
             self.doubts.borrow_mut().remove(&id);
         }
@@ -776,7 +817,8 @@ impl Ui {
     /// tabs when there is none.
     pub fn show_current(self: &Rc<Self>) {
         let mut shown = self.shown.borrow().clone();
-        let live = |c: &CallInfo| !c.is_ended();
+        let left = |c: &CallInfo| self.doubts.borrow().get(&c.id).is_some_and(|d| d.left);
+        let live = |c: &CallInfo| !c.is_ended() && !left(c);
         if shown
             .as_ref()
             .is_none_or(|id| !self.calls.borrow().get(id).is_some_and(live))
@@ -785,7 +827,7 @@ impl Ui {
             let calls = self.calls.borrow();
             shown = calls
                 .values()
-                .find(|c| c.is_ringing_in())
+                .find(|c| c.is_ringing_in() && live(c))
                 .or_else(|| calls.values().find(|c| live(c)))
                 .map(|c| c.id.clone());
         }
@@ -811,7 +853,10 @@ impl Ui {
 
     fn tick(&self) {
         if let Some(c) = self.shown_call() {
-            if c.state == "active" && self.end_of(&c) != Some(End::Unknown) {
+            if self.doubts.borrow().contains_key(&c.id) {
+                // What the page says also depends on the time.
+                self.fill_call_page(&c);
+            } else if c.state == "active" {
                 self.call
                     .status
                     .set_text(&util::call_status("active", Some(talked_secs(&c))));
@@ -1009,6 +1054,8 @@ impl Ui {
         });
         let ui = self.clone();
         self.call.hangup.connect_clicked(move |_| ui.hang_up());
+        let ui = self.clone();
+        self.call.leave.connect_clicked(move |_| ui.leave());
         // The in-call dialpad sends touch tones.
         let ui = self.clone();
         let pad = build_dialpad(Rc::new(move |d| ui.send_dtmf(d)), false);
@@ -1068,67 +1115,125 @@ impl Ui {
                 ended.state = "terminated".into();
                 self.on_call_state(ended);
             } else {
-                self.follow_doubt(c.id, true);
+                self.follow_doubt(c.id, true, Duration::ZERO);
             }
             return;
         };
-        let turn = self.new_doubt(&c.id, true);
+        let now = Instant::now();
+        let mut doubt = self.doubts.borrow().get(&c.id).cloned().unwrap_or_default();
+        doubt.hung_up = true;
+        let number = self.next_turn();
+        if doubt.tried().is_none_or(|t| t >= util::HANG_UP_IN) {
+            doubt.trying = Some((now, number));
+        }
+        self.doubts.borrow_mut().insert(c.id.clone(), doubt);
+        // Unless there is an answer before.
+        self.follow_doubt(c.id.clone(), true, util::SLOW_AFTER);
         let ui = self.clone();
         glib::spawn_future_local(async move {
-            match glib::future_with_timeout(ANSWER_IN, p.hangup(&c.id)).await {
-                // The end itself comes as a change of state. If none
-                // comes, the call wasn't hung up.
-                Ok(Ok(())) => glib::timeout_future(LOOK_AGAIN).await,
-                Ok(Err(e)) => tracing::warn!(error = %e, "hangup failed"),
-                Err(_) => {
-                    tracing::warn!("no answer to hangup");
-                    if let Some(d) = ui.doubts.borrow_mut().get_mut(&c.id) {
-                        if d.turn == turn {
-                            d.end = Some(End::Unknown);
-                        }
+            let answer = p.hangup(&c.id).await;
+            let wait = {
+                let mut doubts = ui.doubts.borrow_mut();
+                let Some(d) = doubts.get_mut(&c.id) else {
+                    return;
+                };
+                match answer {
+                    // The end itself comes as a change of state. If none
+                    // comes, look for the call.
+                    Ok(()) => {
+                        d.trying.get_or_insert((now, number));
+                        LOOK_AGAIN
                     }
-                    ui.show_doubt(&c.id);
+                    Err(e) => {
+                        tracing::warn!(error = %e, "hangup failed");
+                        d.trying = d.trying.filter(|(_, first)| *first != number);
+                        Duration::ZERO
+                    }
                 }
-            }
-            ui.settle(&c.id, turn).await;
+            };
+            ui.show_doubt(&c.id);
+            ui.follow_doubt(c.id, true, wait);
         });
     }
 
-    /// The doubt about this call, with a new turn: answers to older
-    /// questions no longer count.
-    fn new_doubt(&self, id: &str, hung_up: bool) -> u64 {
-        let turn = self.doubt_turn.get() + 1;
-        self.doubt_turn.set(turn);
-        let mut doubts = self.doubts.borrow_mut();
-        // What was known stays on the page until an answer replaces it.
-        let before = doubts.get(id);
-        let doubt = Doubt {
-            turn,
-            hung_up: hung_up || before.is_some_and(|d| d.hung_up),
-            end: before.and_then(|d| d.end),
-        };
-        doubts.insert(id.to_string(), doubt);
-        turn
+    fn next_turn(&self) -> u64 {
+        self.doubt_turn.set(self.doubt_turn.get() + 1);
+        self.doubt_turn.get()
     }
 
-    fn follow_doubt(self: &Rc<Self>, id: String, hung_up: bool) {
-        let turn = self.new_doubt(&id, hung_up);
+    /// Look for this call after `wait`, instead of any look so far. What
+    /// was known stays on the page until an answer replaces it.
+    fn follow_doubt(self: &Rc<Self>, id: String, hung_up: bool, wait: Duration) {
+        let turn = self.next_turn();
+        {
+            let mut doubts = self.doubts.borrow_mut();
+            let d = doubts.entry(id.clone()).or_default();
+            d.turn = turn;
+            d.hung_up |= hung_up;
+        }
         let ui = self.clone();
-        glib::spawn_future_local(async move { ui.settle(&id, turn).await });
+        glib::spawn_future_local(async move {
+            if !wait.is_zero() {
+                glib::timeout_future(wait).await;
+            }
+            ui.settle(&id, turn).await;
+        });
+    }
+
+    /// Whether an answer to a question asked at this turn says something
+    /// new about the call.
+    fn is_news(&self, id: &str, asked: u64) -> bool {
+        self.heard.borrow().get(id).is_none_or(|h| *h < asked)
+    }
+
+    /// The agent has spoken of this call: unless it has ended, it goes on,
+    /// and its page can't be left any more.
+    fn heard_of(&self, id: &str, turn: u64) {
+        self.heard.borrow_mut().insert(id.to_string(), turn);
+        if let Some(d) = self.doubts.borrow_mut().get_mut(id) {
+            d.left = false;
+            d.end = Some(End::GoesOn);
+        }
     }
 
     /// Ask the agent until it is clear whether the call goes on. No answer
     /// is not an end: the page and its button stay up until then.
     async fn settle(self: &Rc<Self>, id: &str, turn: u64) {
-        let mut missing = false;
-        loop {
-            let seen = self.look_for(id).await;
+        let doubt = || {
+            let d = self.doubts.borrow().get(id).cloned();
+            d.filter(|d| d.turn == turn)
+        };
+        // The turn of the last look, if that missed the call.
+        let mut missing = None;
+        while doubt().is_some() {
+            let asked = self.next_turn();
+            let (mut seen, now) = self.look_for(id).await;
             let call = self.calls.borrow().get(id).cloned();
-            let current = self.doubts.borrow().get(id).map(|d| d.turn) == Some(turn);
-            let Some(call) = call.filter(|c| current && !c.is_ended()) else {
+            let Some(call) = call.filter(|c| !c.is_ended()) else {
                 return;
             };
-            let end = util::end_of_call(seen, missing);
+            let heard = self.heard.borrow().get(id).copied();
+            if !self.is_news(id, asked) {
+                // The agent has said since that the call goes on.
+                seen = Seen::There;
+            } else if let Some(now) = now {
+                let other_page = now.is_ringing_in() != call.is_ringing_in();
+                self.calls.borrow_mut().insert(id.to_string(), now);
+                self.heard_of(id, asked);
+                let shown = self.shown.borrow().clone();
+                if shown.is_none() || (shown.as_deref() == Some(id) && other_page) {
+                    self.show_current();
+                }
+                self.show_doubt(id);
+            } else if seen == Seen::Missing {
+                self.heard.borrow_mut().insert(id.to_string(), asked);
+            }
+            // Only now: what the agent said counts also if there is a
+            // newer look.
+            let Some(d) = doubt() else {
+                return;
+            };
+            let end = util::end_of_call(seen, missing.is_some() && missing == heard);
             tracing::info!(?end, "looked for the call");
             if end == End::Ended {
                 let mut ended = call;
@@ -1139,46 +1244,69 @@ impl Ui {
             if let Some(d) = self.doubts.borrow_mut().get_mut(id) {
                 d.end = Some(end);
             }
-            if end == End::GoesOn {
+            let done = end == End::GoesOn && d.tried().is_none_or(|t| t >= util::HANG_UP_IN);
+            if done {
                 // Worth a word only after a try to hang up.
                 self.doubts.borrow_mut().retain(|i, d| i != id || d.hung_up);
-                self.show_doubt(id);
-                return;
             }
             self.show_doubt(id);
-            missing = seen == Seen::Missing;
+            if done {
+                return;
+            }
+            missing = (seen == Seen::Missing).then_some(asked);
             glib::timeout_future(LOOK_AGAIN).await;
         }
     }
 
-    async fn look_for(&self, id: &str) -> Seen {
+    /// The call as the agent lists it, if it does.
+    async fn look_for(&self, id: &str) -> (Seen, Option<CallInfo>) {
         let Some(p) = self.agent_call() else {
-            return Seen::NoAnswer;
+            return (Seen::NoAnswer, None);
         };
         let look = async {
             let calls = p.list_calls().await?;
-            if calls.iter().any(|c| c.id == id && !c.is_ended()) {
-                return Ok(Seen::There);
+            let call = calls.into_iter().find(|c| c.id == id && !c.is_ended());
+            if call.is_some() {
+                return Ok((Seen::There, call));
             }
             // Without a modem the agent knows of no call either way.
-            Ok(match p.modem_state().await?.as_str() {
+            let seen = match p.modem_state().await?.as_str() {
                 "no-modem" => Seen::NoAnswer,
                 _ => Seen::Missing,
-            })
+            };
+            Ok((seen, None))
         };
         match glib::future_with_timeout(ANSWER_IN, look).await {
             Ok(Ok(seen)) => seen,
             Ok(Err::<_, zbus::Error>(e)) => {
                 tracing::warn!(error = %e, "cannot ask for the calls");
-                Seen::NoAnswer
+                (Seen::NoAnswer, None)
             }
-            Err(_) => Seen::NoAnswer,
+            Err(_) => (Seen::NoAnswer, None),
         }
     }
 
-    /// What is known about a call in doubt.
+    /// Leave the page of a call nobody can tell about. It is still looked
+    /// for.
+    fn leave(self: &Rc<Self>) {
+        let Some(c) = self.shown_call() else {
+            return;
+        };
+        if self.end_of(&c) != Some(End::Unknown) {
+            return;
+        }
+        tracing::info!("left the page of a call in doubt");
+        if let Some(d) = self.doubts.borrow_mut().get_mut(&c.id) {
+            d.left = true;
+        }
+        self.show_current();
+    }
+
+    /// What the page says about a call in doubt.
     fn end_of(&self, c: &CallInfo) -> Option<End> {
-        self.doubts.borrow().get(&c.id).and_then(|d| d.end)
+        let doubts = self.doubts.borrow();
+        let d = doubts.get(&c.id)?;
+        util::end_to_show(d.end, d.hung_up, d.tried())
     }
 
     fn show_doubt(&self, id: &str) {
@@ -1221,10 +1349,21 @@ impl Ui {
         let note = util::hangup_note(end);
         self.call.hangup_note.set_text(note);
         self.call.hangup_note.set_visible(!note.is_empty());
+        if end == Some(End::Waiting) {
+            self.call.hangup_note.add_css_class("waiting");
+        } else {
+            self.call.hangup_note.remove_css_class("waiting");
+        }
+        let unknown = end == Some(End::Unknown);
+        self.call.leave.set_visible(unknown);
+        // A small screen has no room for the dialpad and this button.
+        self.call.dtmf.set_visible(!unknown);
         self.call.hangup.set_sensitive(live);
         self.call.mute.set_sensitive(live);
         self.call.speaker.set_sensitive(live);
-        self.call.keypad.set_sensitive(c.state == "active");
+        self.call
+            .keypad
+            .set_sensitive(c.state == "active" && !unknown);
         if !live {
             self.updating.set(true);
             self.call.keypad.set_active(false);
@@ -1335,6 +1474,8 @@ impl Ui {
                         tracing::warn!(error = %e, "decline failed");
                     }
                 });
+                // With no agent nothing else would close the page.
+                self.leave();
             }
             None => {
                 let mut d = c;
@@ -1605,6 +1746,7 @@ impl Ui {
                     self.on_call_state(info);
                 }
                 Step::TapHangUp => self.call.hangup.emit_clicked(),
+                Step::TapLeave => self.call.leave.emit_clicked(),
                 Step::Emergency => self.show_emergency(),
                 Step::Shot(p) => {
                     if let Err(e) = self.shot_after_paint(p).await {
@@ -1838,6 +1980,12 @@ fn build_call_page() -> CallPage {
         .wrap(true)
         .justify(gtk::Justification::Center)
         .build();
+    let leave = gtk::Button::builder()
+        .label("Leave this page")
+        .css_classes(["pill"])
+        .visible(false)
+        .halign(gtk::Align::Center)
+        .build();
     let hangup = gtk::Button::builder()
         .icon_name("call-stop-symbolic")
         .css_classes(["hangup-button"])
@@ -1856,6 +2004,7 @@ fn build_call_page() -> CallPage {
         row.upcast_ref(),
         route_note.upcast_ref(),
         hangup_note.upcast_ref(),
+        leave.upcast_ref(),
         hangup.upcast_ref(),
     ] {
         root.append(w);
@@ -1874,6 +2023,7 @@ fn build_call_page() -> CallPage {
         route_note,
         hangup_note,
         hangup,
+        leave,
     }
 }
 
